@@ -4,6 +4,7 @@ Only this file runs in Docker. So it must be self-contained.
 """
 
 import os
+import sys
 import re
 import shutil
 import argparse
@@ -31,6 +32,60 @@ def run_cmd(cmd: Union[str, List[str]], capture_output: bool = False) -> Optiona
         return res.stdout.decode()
     else:
         return None
+
+
+def is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def _patch_dylib(path: Path) -> None:
+    """Adjust __DATA_CONST flags so macOS 15 accepts the library."""
+    try:
+        subprocess.run(
+            [
+                "xcrun",
+                "vtool",
+                "-set",
+                "segprot",
+                "__DATA_CONST",
+                "r--",
+                "rw-",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "xcrun",
+                "vtool",
+                "-set",
+                "segflags",
+                "__DATA_CONST",
+                "0x4",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", str(path)],
+            check=True,
+            capture_output=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError) as ex:
+        logger.warning(f"Failed to patch {path}: {ex}")
+
+
+def patch_dylibs(root: Path) -> None:
+    if not is_macos():
+        return
+    dylibs = list(root.rglob("*.dylib"))
+    if not dylibs:
+        return
+    logger.debug(f"Patching {len(dylibs)} dylibs under {root}")
+    for dylib in dylibs:
+        _patch_dylib(dylib)
 
 
 def record_paths(dir: Path, root: Path, lean_bin: Path) -> None:
@@ -94,8 +149,12 @@ def launch_progressbar(paths: List[Union[str, Path]]) -> Generator[None, None, N
     num_total = len(olean_files)
     p = Process(target=_monitor, args=(paths, num_total), daemon=True)
     p.start()
-    yield
-    p.kill()
+    try:
+        yield
+    finally:
+        p.join(timeout=1)
+        if p.is_alive():
+            p.terminate()
 
 
 def get_lean_version() -> str:
@@ -154,7 +213,6 @@ def is_new_version(v: str) -> bool:
 
 
 def main() -> None:
-    import ipdb; ipdb.set_trace()
     parser = argparse.ArgumentParser()
     parser.add_argument("repo_name")
     parser.add_argument("--no-deps", action="store_true")
@@ -163,20 +221,22 @@ def main() -> None:
     num_procs = int(os.environ["NUM_PROCS"])
     repo_name = args.repo_name
     os.chdir(repo_name)
-    
-    if is_new_version(get_lean_version()):
-            packages_path = ".lake/packages"
-            build_path = ".lake/build"
+
+    extractor_src = Path(__file__).with_name("ExtractData.lean").resolve()
+    extractor_dst = Path("ExtractData.lean")
+    shutil.copy2(extractor_src, extractor_dst)
+
+    lean_version = get_lean_version()
+    use_new_layout = is_new_version(lean_version)
+    if use_new_layout:
+        packages_path = ".lake/packages"
+        build_path = ".lake/build"
     else:
         packages_path = "lake-packages"
         build_path = "build"
-    
-    # if check_files(packages_path, args.no_deps):
-    #     logger.info(f"The repo {repo_name} has already been traced.")
-    #     return
 
     # If the lean4 package exists, we assume the build has completed and we just need to trace
-    if (Path(".lake/packages/lean4") if is_new_version(get_lean_version()) else Path("lake-packages/lean4")).exists():
+    if (Path(".lake/packages/lean4") if use_new_layout else Path("lake-packages/lean4")).exists():
         logger.info(f"The repo {repo_name} has already been built, but has not been traced.")
     else:
         # Build the repo using lake.
@@ -187,7 +247,22 @@ def main() -> None:
                 run_cmd("lake exe cache get")
             except subprocess.CalledProcessError:
                 pass
-        run_cmd("lake build")
+
+        # Try building; on macOS, if the build fails due to SG_READ_ONLY, patch dylibs and retry once.
+        try:
+            run_cmd("lake build")
+        except subprocess.CalledProcessError as e:
+            if is_macos():
+                logger.warning("lake build failed; patching dylibs for macOS and retrying once")
+                patch_dylibs(Path(packages_path))
+                patch_dylibs(Path(build_path))
+                run_cmd("lake build")
+            else:
+                raise
+
+        # Ensure final artifacts are patched as well.
+        patch_dylibs(Path(packages_path))
+        patch_dylibs(Path(build_path))
 
         # Copy the Lean 4 stdlib into the path of packages.
         lean_prefix = run_cmd(f"lean --print-prefix", capture_output=True).strip()
@@ -200,12 +275,16 @@ def main() -> None:
         dirs_to_monitor.append(packages_path)
     
     logger.info(f"Tracing {repo_name}")
-    with launch_progressbar(dirs_to_monitor):
-        cmd = f"lake env lean --threads {num_procs} --run ExtractData.lean"
-        if args.no_deps:
-            cmd += " noDeps"
-        logger.debug(cmd)
-        run_cmd(cmd, capture_output=True)
+    try:
+        with launch_progressbar(dirs_to_monitor):
+            cmd = f"lake env lean --threads {num_procs} --run ExtractData.lean"
+            if args.no_deps:
+                cmd += " noDeps"
+            logger.debug(cmd)
+            run_cmd(cmd, capture_output=True)
+    finally:
+        if extractor_dst.exists():
+            extractor_dst.unlink()
 
     assert check_files(packages_path, args.no_deps), "Some files failed to be processed."
 
